@@ -1,0 +1,13 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>Card.qml</file>
+        <file>ActionButton.qml</file>
+        <file>MetricRow.qml</file>
+        <file>ProfileCard.qml</file>
+        <file>ResultPicker.qml</file>
+        <file>HelpOverlay.qml</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/de.json">i18n/de.json</file>
+    </qresource>
+</RCC>

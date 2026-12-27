@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Omamark
+Name[de]=Omamark
+Comment=Find out what this PC is good at, and compare it with others
+Comment[de]=Herausfinden, was dieser PC gut kann, und mit anderen vergleichen
+Exec=omamark
+Icon=omamark
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=omamark

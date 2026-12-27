@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""omamark - find out what a Linux PC is good at, and compare it with others."""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+# Bump whenever a workload changes: results from different suites never compare.
+SUITE = 1
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omamark/home"
+SYS = Path("/sys")
+
+
+def find_home():
+    """$OMAMARK_HOME, the folder picked with `omamark home`, or the usual data folder."""
+    if os.environ.get("OMAMARK_HOME"):
+        return Path(os.environ["OMAMARK_HOME"]).expanduser().absolute()
+    try:
+        return Path(CONFIG.read_text().strip() or "/nonexistent").expanduser()
+    except OSError:
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "omamark"
+
+
+HOME = find_home()
+RESULTS = HOME / "results"
+REFERENCE = HERE / "reference.json"
+
+TORCH = "2.16.0"
+TORCH_PYTHON = "3.13"
+TORCH_INDEX = {"nvidia": "cu132", "amd": "rocm10.2", "cpu": "cpu"}
+TORCH_SIZE_GB = {"nvidia": 6, "amd": 15, "cpu": 1.5}  # rough, unpacked
+
+LLAMA_BUILD = "b13729"
+LLAMA = {
+    "x86_64": ("x64", "5d42555c3cb8ca9094cde56b158dd30bad2e4f192a163d0b479c6bb621465817"),
+    "aarch64": ("arm64", "796c65a757728d4cb2ba5192a54f9522e51262480ef24e01054374e3dbc4955b"),
+}
+MODEL = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+MODEL_URL = ("https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/"
+             "91cad51170dc346986eccefdc2dd33a9da36ead9/" + MODEL)
+MODEL_SHA = "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"
+
+GERMAN = (os.environ.get("OMAMARK_LANG") or os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES")
+          or os.environ.get("LANG") or "").startswith("de")
+
+
+def L(en, de):
+    return de if GERMAN else en
+
+
+PROFILES = {
+    "basics": L("Basics (CPU, memory, SSD)", "Grundlagen (CPU, RAM, SSD)"),
+    "coding": L("Programming (compiling)", "Programmieren (Kompilieren)"),
+    "graphics": L("Graphics and games", "Grafik und Spiele"),
+    "training": L("AI training (PyTorch)", "KI-Training (PyTorch)"),
+    "inference": L("AI use (local language model)", "KI-Nutzung (lokales Sprachmodell)"),
+    "endurance": L("Endurance (10 minutes of full load)", "Dauerlast (10 Minuten Volllast)"),
+    "battery": L("On battery", "Akkubetrieb"),
+}
+# Too long, or impossible while charging, to belong in every run.
+ON_REQUEST = ("endurance", "battery")
+# key: (profile, label, unit). Higher is better for every metric.
+METRICS = {
+    "cpu_single": ("basics", L("CPU, one thread", "CPU, ein Thread"), "MIPS"),
+    "cpu_multi": ("basics", L("CPU, all threads", "CPU, alle Threads"), "MIPS"),
+    "mem_copy": ("basics", L("Memory copy", "RAM kopieren"), "GB/s"),
+    "disk_seq_read": ("basics", L("SSD read, sequential", "SSD lesen, sequenziell"), "MB/s"),
+    "disk_seq_write": ("basics", L("SSD write, sequential", "SSD schreiben, sequenziell"), "MB/s"),
+    "disk_rand_read": ("basics", L("SSD read, 4K random", "SSD lesen, 4K zufällig"), "IOPS"),
+    "compile": ("coding", L("Compiling C code", "C-Code kompilieren"), L("files/s", "Dateien/s")),
+    "graphics": ("graphics", L("Rendering at 1920×1080", "Rendern in 1920×1080"), L("frames/s", "Bilder/s")),
+    "train_cnn": ("training", L("Image network", "Bildnetz"), "img/s"),
+    "train_transformer": ("training", L("Language network", "Sprachnetz"), "tok/s"),
+    "llm_prompt": ("inference", L("Reading the prompt", "Prompt einlesen"), "tok/s"),
+    "llm_generate": ("inference", L("Writing the answer", "Antwort schreiben"), "tok/s"),
+    "endurance": ("endurance", L("CPU, last third of the run", "CPU, letztes Drittel"), "MIPS"),
+    "battery_idle": ("battery", L("Battery life, idle", "Akkulaufzeit, Leerlauf"), L("hours", "Stunden")),
+    "battery_cpu": ("battery", L("CPU on battery, all threads", "CPU im Akkubetrieb, alle Threads"), "MIPS"),
+}
+
+
+class Skip(Exception):
+    """A test cannot run on this machine; the message says why."""
+
+
+EVENTS = False  # --events: one JSON object per line, for the app
+
+
+def say(text=""):
+    if not EVENTS:
+        print(text, flush=True)
+
+
+def event(kind, **data):
+    if EVENTS:
+        print(json.dumps({"event": kind, **data}, ensure_ascii=False), flush=True)
+
+
+def step(name):
+    say(f"    {name} …")
+    event("step", text=name)
+
+
+def confirm(question, assume_yes=False):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        say(f"{question} {L('No terminal to ask in, so no.', 'Kein Terminal für die Rückfrage, also nein.')}")
+        return False
+    return input(f"{question} [{L('y/N', 'j/N')}] ").strip().lower() in ("y", "yes", "j", "ja")
+
+
+def capture(cmd, timeout=600, **kw):
+    try:
+        p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, **kw)
+    except FileNotFoundError:
+        raise Skip(L(f"{cmd[0]} is missing", f"{cmd[0]} fehlt"))
+    except subprocess.TimeoutExpired:
+        raise Skip(L(f"{Path(cmd[0]).name} timed out", f"{Path(cmd[0]).name}: Zeit überschritten"))
+    if p.returncode:
+        tail = (p.stderr.strip() or p.stdout.strip()).splitlines()[-1:] or ["?"]
+        raise Skip(f"{Path(cmd[0]).name}: {tail[0][:200]}")
+    return p.stdout
+
+
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+# --- the machine ----------------------------------------------------------
+
+def pci_name(vendor, device, ids="/usr/share/hwdata/pci.ids"):
+    """The marketing name in brackets if there is one: "Navi 32 [Radeon RX 7800 XT]"."""
+    maker = {"0x1002": "AMD", "0x8086": "Intel", "0x10de": "NVIDIA"}.get(vendor, "GPU")
+    block = re.search(rf"^{vendor[2:]}  .*\n((?:[\t#].*\n)*)", read(ids) + "\n", re.M)
+    name = re.search(rf"^\t{device[2:]}  (.+)$", block.group(1), re.M) if block else None
+    if not name:
+        return f"{maker} {device}"
+    short = re.search(r"\[(.+)\]", name.group(1))
+    return f"{maker} {short.group(1) if short else name.group(1)}"
+
+
+def gpus():
+    """GPU names by vendor. No serial numbers or bus ids."""
+    found = []
+    try:
+        out = capture(["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
+                       "--format=csv,noheader,nounits"], 20)
+        for line in out.splitlines():
+            name, mem, driver = [x.strip() for x in line.split(",")]
+            found.append({"vendor": "nvidia", "name": name, "vram_mb": int(mem) if mem.isdigit() else None,
+                          "driver": driver})
+    except (Skip, ValueError):
+        pass
+    vendors = {"0x1002": "amd", "0x8086": "intel", "0x10de": "nvidia"}
+    for card in sorted((SYS / "class/drm").glob("card[0-9]*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        vendor = vendors.get(read(card / "device/vendor"))
+        if not vendor or (vendor == "nvidia" and any(g["vendor"] == "nvidia" for g in found)):
+            continue
+        vram = read(card / "device/mem_info_vram_total")
+        found.append({"vendor": vendor, "name": pci_name(read(card / "device/vendor"), read(card / "device/device")),
+                      "vram_mb": int(vram) >> 20 if vram.isdigit() else None,
+                      "driver": platform.release()})
+    return found
+
+
+def batteries():
+    return [s for s in sorted((SYS / "class/power_supply").glob("*"))
+            if read(s / "type") == "Battery" and read(s / "scope") != "Device"]
+
+
+def power_state():
+    supplies = (SYS / "class/power_supply").glob("*")
+    mains = any(read(s / "type") in ("Mains", "USB") and read(s / "online") not in ("", "0") for s in supplies)
+    profile = read(SYS / "firmware/acpi/platform_profile") or None
+    try:
+        profile = capture(["powerprofilesctl", "get"], 5).strip() or profile
+    except Skip:
+        pass
+    # A desktop has no battery and therefore always runs on mains power.
+    return {"on_mains": mains or not batteries(), "profile": profile}
+
+
+def preflight(wanted):
+    """What would make this run slower than the machine is, as codes (see explain)."""
+    problems, power = [], power_state()
+    if set(wanted) - {"battery"}:
+        if not power["on_mains"]:
+            problems.append("battery")
+        if power["profile"] in ("power-saver", "low-power", "quiet"):
+            problems.append(f"profile:{power['profile']}")
+    busy = cpu_busy()
+    if busy > 0.10:
+        problems.append(f"busy:{busy * 100:.0f}")
+    gpu = gpu_busy()
+    if gpu > 30:
+        problems.append(f"gpu:{gpu:.0f}")
+    return power, problems
+
+
+def cpu_busy(seconds=1.0):
+    """Share of the CPU in use right now. The load average would still count the last test."""
+    def ticks():
+        t = [int(x) for x in read("/proc/stat").splitlines()[0].split()[1:9]]
+        return sum(t), t[3] + t[4]
+    total, idle = ticks()
+    time.sleep(seconds)
+    total2, idle2 = ticks()
+    return 1 - (idle2 - idle) / max(1, total2 - total)
+
+
+def gpu_busy():
+    """Load of the busiest GPU in percent: the middle of a few looks, as the desktop itself causes short peaks."""
+    looks = []
+    for _ in range(3):
+        seen = [int(x) for x in (read(f) for f in (SYS / "class/drm").glob("card[0-9]/device/gpu_busy_percent"))
+                if x.isdigit()]
+        try:
+            out = capture(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], 10)
+            seen += [int(x) for x in out.split() if x.isdigit()]
+        except Skip:
+            pass
+        looks.append(max(seen, default=0))
+        time.sleep(0.2)
+    return statistics.median(looks)
+
+
+def explain(problem):
+    code, _, detail = problem.partition(":")
+    return {
+        "battery": L("Running on battery: plug in the charger.", "Akkubetrieb: Netzteil anstecken."),
+        "profile": L(f"Power profile is {detail}: switch to performance.",
+                     f"Energieprofil ist {detail}: auf performance umstellen."),
+        "busy": L(f"Other programs use {detail}% of the CPU: close them.",
+                  f"Andere Programme belasten die CPU zu {detail} %: bitte schließen."),
+        "gpu": L(f"Other programs use {detail}% of a graphics card: close them.",
+                 f"Andere Programme belasten eine Grafikkarte zu {detail} %: bitte schließen."),
+        "model": L(f"Another language model was used: {detail}", f"Anderes Sprachmodell benutzt: {detail}"),
+    }.get(code, problem)
+
+
+def machine():
+    info = read("/proc/cpuinfo")
+    model = re.search(r"model name\s*:\s*(.+)", info)
+    mem = re.search(r"MemTotal:\s*(\d+)", read("/proc/meminfo"))
+    osrel = re.search(r'^PRETTY_NAME="?([^"\n]+)', read("/etc/os-release"), re.M)
+    dmi = " ".join(x for x in (read(SYS / "class/dmi/id/sys_vendor"),
+                               read(SYS / "class/dmi/id/product_name")) if x)
+    return {"model": dmi or None, "cpu": model.group(1) if model else platform.machine(),
+            "threads": os.cpu_count(), "ram_gb": round(int(mem.group(1)) / 1048576, 1) if mem else None,
+            "gpus": gpus(), "os": osrel.group(1) if osrel else "Linux", "kernel": platform.release()}
+
+
+class TempWatch:
+    """Highest CPU temperature while a profile runs."""
+
+    def __enter__(self):
+        self.max, self.stop = None, threading.Event()
+        self.sensor = next((h / "temp1_input" for h in (SYS / "class/hwmon").glob("hwmon*")
+                            if read(h / "name") in ("k10temp", "coretemp", "zenpower", "cpu_thermal")), None)
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+        return self
+
+    def watch(self):
+        while self.sensor and not self.stop.wait(1):
+            value = read(self.sensor)
+            if value.lstrip("-").isdigit():
+                self.max = max(self.max or 0, int(value) / 1000)
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+
+# --- basics ---------------------------------------------------------------
+
+def parse_7z(out):
+    m = re.search(r"^Tot:\s+\d+\s+\d+\s+(\d+)\s*$", out, re.M)
+    if not m:
+        raise Skip(L("7-Zip printed no rating", "7-Zip lieferte keinen Wert"))
+    return float(m.group(1))
+
+
+def seven_zip():
+    return next((e for e in ("7z", "7zz", "7za") if shutil.which(e)), None)
+
+
+def rate_cpu(threads):
+    exe = seven_zip()
+    if not exe:
+        raise Skip(L("7-Zip is missing (omamark setup basics)", "7-Zip fehlt (omamark setup basics)"))
+    return parse_7z(capture([exe, "b", "1", f"-mmt{threads}", "-md24"]))
+
+
+def bench_cpu(repeats):
+    return {"cpu_single": [rate_cpu(1) for _ in range(repeats)],
+            "cpu_multi": [rate_cpu(os.cpu_count()) for _ in range(repeats)]}
+
+
+COPY_MB = 256
+
+
+def _copy_worker(barrier, queue, seconds):
+    size = COPY_MB << 20
+    # Written, not zeroed: untouched pages would all map to one cached zero page.
+    src, dst = memoryview(bytearray(b"\x5a") * size), memoryview(bytearray(b"\xa5") * size)
+    barrier.wait()
+    start, n = time.perf_counter(), 0
+    while time.perf_counter() - start < seconds:
+        dst[:] = src
+        n += 1
+    queue.put(n * size / (time.perf_counter() - start))
+
+
+def bench_memory(repeats, seconds=2):
+    free = re.search(r"MemAvailable:\s*(\d+)", read("/proc/meminfo"))
+    room = int(free.group(1)) // 1024 // (COPY_MB * 3) if free else 1
+    workers = min(4, os.cpu_count() or 1)
+    if room < workers:
+        raise Skip(L("not enough free memory", "zu wenig freier Arbeitsspeicher"))
+    ctx, runs = mp.get_context("fork"), []
+    for _ in range(repeats):
+        barrier, queue = ctx.Barrier(workers), ctx.Queue()
+        procs = [ctx.Process(target=_copy_worker, args=(barrier, queue, seconds)) for _ in range(workers)]
+        for p in procs:
+            p.start()
+        runs.append(sum(queue.get(timeout=60) for _ in procs) / 1e9)
+        for p in procs:
+            p.join()
+    return {"mem_copy": runs}
+
+
+def bench_disk(repeats, folder, seconds=5):
+    if not shutil.which("fio"):
+        raise Skip(L("fio is missing (omamark setup basics)", "fio fehlt (omamark setup basics)"))
+    folder.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(folder).free < 3 << 30:
+        raise Skip(L(f"less than 3 GB free in {folder}", f"weniger als 3 GB frei in {folder}"))
+    if capture(["stat", "-f", "-c", "%T", folder]).strip() in ("tmpfs", "ramfs"):
+        raise Skip(L(f"{folder} is in memory, not on a drive", f"{folder} liegt im RAM, nicht auf einem Laufwerk"))
+    jobs = {"disk_seq_write": ("write", "1M", 8), "disk_seq_read": ("read", "1M", 8),
+            "disk_rand_read": ("randread", "4k", 32)}
+    out = {}
+    with tempfile.TemporaryDirectory(prefix="omamark-", dir=folder) as tmp:
+        base = ["fio", f"--filename={tmp}/data", "--name=omamark", "--size=1G", "--direct=1",
+                "--ioengine=libaio", "--refill_buffers", "--thread", "--output-format=json"]
+        # Lay the whole file out first, so that no read hits a hole.
+        capture(base + ["--rw=write", "--bs=1M", "--iodepth=8", "--end_fsync=1"])
+        for key, (rw, bs, depth) in jobs.items():
+            side = "write" if "write" in rw else "read"
+            runs = []
+            for _ in range(repeats):
+                cmd = base + [f"--rw={rw}", f"--bs={bs}", f"--iodepth={depth}",
+                              "--time_based", f"--runtime={seconds}"]
+                if side == "write":
+                    cmd.append("--end_fsync=1")
+                text = capture(cmd)
+                job = json.loads(text[text.index("{"):])["jobs"][0][side]
+                runs.append(job["iops"] if bs == "4k" else job["bw_bytes"] / 1e6)
+            out[key] = runs
+    return out
+
+
+# --- programming ----------------------------------------------------------
+
+def c_source(n, functions=60):
+    """Made-up but ordinary C: arithmetic, branches, loops and structs. The same on every PC."""
+    out = ["#include <stdint.h>", "typedef struct { uint32_t a, b; double w[8]; } item;"]
+    for i in range(functions):
+        k = (n * 7919 + i * 104729) % 65521 + 3
+        out.append(f"""
+uint32_t f{n}_{i}(item *p, uint32_t n, const uint32_t *in) {{
+    uint32_t h = {k}u;
+    for (uint32_t i = 0; i < n; i++) {{
+        switch ((in[i] ^ h) % 7u) {{
+        case 0: h = h * {k | 1}u + in[i]; break;
+        case 1: h ^= (h >> {k % 13 + 3}) | (in[i] << {k % 11 + 2}); break;
+        case 2: p[i].a += h; h += p[i].b * {k % 251}u; break;
+        case 3: for (int j = 0; j < 8; j++) p[i].w[j] = p[i].w[j] * 0.{k} + h; break;
+        case 4: if (p[i].a > p[i].b) {{ uint32_t t = p[i].a; p[i].a = p[i].b; p[i].b = t; }} break;
+        case 5: h = {f"f{n}_{i - 1}(p, n / 2, in)" if i else "h + 1"}; break;
+        default: h -= (uint32_t)p[i].w[h & 7u];
+        }}
+    }}
+    return h;
+}}""")
+    return "\n".join(out) + "\n"
+
+
+def bench_coding(repeats):
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        raise Skip(L("gcc is missing (omamark setup basics)", "gcc fehlt (omamark setup basics)"))
+    from concurrent.futures import ThreadPoolExecutor
+    runs, files = [], max(64, os.cpu_count() * 8)
+    with tempfile.TemporaryDirectory(prefix="omamark-") as tmp:
+        names = [Path(tmp) / f"m{n}.c" for n in range(files)]
+        for n, name in enumerate(names):
+            name.write_text(c_source(n % 64))
+
+        def build(name):
+            capture([cc, "-O2", "-c", name, "-o", name.with_suffix(".o")])
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            list(pool.map(build, names[:16]))  # load the compiler into the cache
+            for _ in range(repeats):
+                start = time.perf_counter()
+                list(pool.map(build, names))
+                runs.append(files / (time.perf_counter() - start))
+    return {"runs": {"compile": runs}, "software": capture([cc, "--version"]).splitlines()[0]}
+
+
+# --- graphics -------------------------------------------------------------
+
+# Only scenes heavy enough that the GPU sets the pace. glmark2's light ones run at
+# thousands of frames per second, where the driver and the CPU decide instead.
+SCENES = ("terrain", "refract", "desktop:effect=blur:blur-radius=10:passes=2:separable=true:windows=4")
+
+
+def parse_glmark(out):
+    name = re.search(r"GL_RENDERER:\s*(.+)", out)
+    size = re.search(r"Surface Size:\s*(\d+x\d+)", out)
+    fps = [int(x) for x in re.findall(r"FPS:\s*(\d+)", out)]
+    if not name or not fps or min(fps) <= 0:
+        raise Skip(L("glmark2 printed no result", "glmark2 lieferte kein Ergebnis"))
+    if size and size.group(1) != "1920x1080":
+        raise Skip(f"glmark2: {size.group(1)}")
+    # Geometric mean, so that one very light scene can't decide the result.
+    return re.split(r"\s*[(/]", name.group(1))[0].strip(), statistics.geometric_mean(fps)
+
+
+def bench_graphics(repeats):
+    exe = "glmark2-es2-wayland" if os.environ.get("WAYLAND_DISPLAY") else "glmark2-es2"
+    if not shutil.which(exe):
+        raise Skip(L("glmark2 is missing (omamark setup basics)", "glmark2 fehlt (omamark setup basics)"))
+    nvidia = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+    ways = [{}, {"DRI_PRIME": "1"}]
+    if Path(nvidia).exists():
+        ways.append({"__NV_PRIME_RENDER_OFFLOAD": "1", "__EGL_VENDOR_LIBRARY_FILENAMES": nvidia,
+                     "__GLX_VENDOR_LIBRARY_NAME": "nvidia"})
+
+    def run(way, scenes, seconds):
+        cmd = [exe, "--off-screen", "-s", "1920x1080"]
+        for scene in scenes:
+            cmd += ["-b", f"{scene}:duration={seconds}"]
+        return parse_glmark(capture(cmd, 300, env=dict(os.environ, **way)))
+    devices, errors, seen = [], [], set()
+    for way in ways:
+        try:
+            # A quick look at which GPU this way leads to; two may lead to the same.
+            name, _ = run(way, SCENES[:1], 0.5)
+            if name in seen or "llvmpipe" in name.lower():
+                continue
+            seen.add(name)
+            step(name)
+            devices.append({"name": name, "runs": {"graphics": [run(way, SCENES, 3)[1] for _ in range(repeats)]}})
+        except Skip as e:
+            if str(e) not in errors:
+                errors.append(str(e))
+    if not devices:
+        raise Skip("; ".join(errors) or L("no GPU found", "keine Grafikkarte gefunden"))
+    return {"devices": devices, "errors": errors, "software": "glmark2"}
+
+
+# --- endurance and battery ------------------------------------------------
+
+def bench_endurance(minutes):
+    runs, start = [], time.perf_counter()
+    while len(runs) < 3 or time.perf_counter() - start < minutes * 60:
+        runs.append(rate_cpu(os.cpu_count()))
+        done = min(1, (time.perf_counter() - start) / (minutes * 60))
+        event("progress", percent=round(done * 100))
+    late = runs[-max(1, len(runs) // 3):]
+    return {"runs": {"endurance": late}, "curve": runs, "kept": statistics.median(late) / max(runs[:3]),
+            "software": f"{minutes:g} min"}
+
+
+def battery_watts(b):
+    power = read(b / "power_now")
+    if power.lstrip("-").isdigit():
+        return abs(int(power)) / 1e6
+    current, volt = read(b / "current_now"), read(b / "voltage_now")
+    return abs(int(current)) * int(volt) / 1e12 if current.lstrip("-").isdigit() and volt.isdigit() else 0
+
+
+def battery_wh(b):
+    energy = read(b / "energy_full")
+    if energy.isdigit():
+        return int(energy) / 1e6
+    charge, volt = read(b / "charge_full"), read(b / "voltage_min_design") or read(b / "voltage_now")
+    return int(charge) * int(volt) / 1e12 if charge.isdigit() and volt.isdigit() else 0
+
+
+def bench_battery(repeats, seconds=60):
+    found = batteries()
+    if not found:
+        raise Skip(L("this PC has no battery", "dieser PC hat keinen Akku"))
+    if power_state()["on_mains"]:
+        raise Skip(L("unplug the charger first", "zuerst das Netzteil abstecken"))
+    step(L("Idle, please don't use the PC", "Leerlauf, PC bitte nicht benutzen"))
+    # The battery's own sensor updates slowly, and right after unplugging it lags.
+    time.sleep(seconds / 6)
+    watts = []
+    for _ in range(max(1, int(seconds / 2))):
+        time.sleep(2 if seconds >= 2 else 0)
+        watts.append(sum(battery_watts(b) for b in found))
+    full, idle = sum(battery_wh(b) for b in found), statistics.median(watts)
+    if not full or not idle:
+        raise Skip(L("the battery reports no power draw", "der Akku meldet keinen Verbrauch"))
+    step("CPU")
+    return {"runs": {"battery_idle": [full / idle], "battery_cpu": [rate_cpu(os.cpu_count()) for _ in range(repeats)]},
+            "watts": idle, "software": f"{full:.0f} Wh, {idle:.1f} W"}
+
+
+# --- AI -------------------------------------------------------------------
+
+def torch_python():
+    return Path(os.environ.get("OMAMARK_TORCH_PYTHON") or HOME / "venv/bin/python")
+
+
+def bench_training(repeats):
+    python = torch_python()
+    if not python.exists():
+        raise Skip(L("PyTorch is missing (omamark setup training)", "PyTorch fehlt (omamark setup training)"))
+    text = capture([python, "-I", HERE / "workloads/train.py", "--repeats", repeats], 1800)
+    data = json.loads(text.splitlines()[-1])
+    if not data["devices"]:
+        raise Skip("; ".join(data["errors"]) or "PyTorch")
+    return data
+
+
+def llama_bench():
+    return next(iter(sorted((HOME / "llama").glob("**/llama-bench"))), None)
+
+
+def parse_devices(text):
+    found = re.findall(r"^\s+(\w+): (.+) \(\d+ MiB, \d+ MiB free\)\s*$", text, re.M)
+    return [(i, n) for i, n in found if "llvmpipe" not in n.lower()]
+
+
+def bench_inference(repeats):
+    exe, model = llama_bench(), Path(os.environ.get("OMAMARK_MODEL") or HOME / "models" / MODEL)
+    if not exe or not model.exists():
+        raise Skip(L("the language model is missing (omamark setup inference)",
+                     "das Sprachmodell fehlt (omamark setup inference)"))
+    devices, errors = [], []
+    # One device at a time, or llama.cpp would split the model across all GPUs.
+    for dev, name in parse_devices(capture([exe, "--list-devices"], 60)) + [("none", "CPU")]:
+        step(name)
+        try:
+            rows = json.loads(capture([exe, "-m", model, "-p", "512", "-n", "128", "-r", repeats, "-dev", dev,
+                                       "-ngl", "0" if dev == "none" else "99", "-o", "json"], 900))
+        except (Skip, ValueError) as e:
+            errors.append(f"{name}: {e}")
+            continue
+        runs = {("llm_prompt" if r["n_prompt"] else "llm_generate"): r["samples_ts"] for r in rows}
+        devices.append({"name": name, "runs": runs})
+    if not devices:
+        raise Skip("; ".join(errors))
+    return {"devices": devices, "errors": errors, "software": f"llama.cpp {LLAMA_BUILD}",
+            "model": model.name}
+
+
+# --- results --------------------------------------------------------------
+
+def summarize(runs):
+    middle = statistics.median(runs)
+    return {"value": middle, "spread": (max(runs) - min(runs)) / middle if middle else 0, "runs": runs}
+
+
+def best_device(devices):
+    """The device a user would pick: the best geometric mean over its metrics."""
+    most = max(len(d["runs"]) for d in devices)
+    return max((d for d in devices if len(d["runs"]) == most),
+               key=lambda d: sum(math.log(statistics.median(r)) for r in d["runs"].values()))
+
+
+def score(metrics, reference, profile):
+    """100 = the reference machine. None unless every metric of the profile was measured."""
+    keys = [k for k, m in METRICS.items() if m[0] == profile]
+    ref = (reference or {}).get("metrics", {})
+    if not reference or reference.get("suite") != SUITE or any(k not in metrics or k not in ref for k in keys):
+        return None
+    return 100 * math.exp(statistics.mean(math.log(metrics[k]["value"] / ref[k]["value"]) for k in keys))
+
+
+def load(path):
+    p = Path(path)
+    if not p.exists() and (RESULTS / f"{path}.json").exists():
+        p = RESULTS / f"{path}.json"
+    try:
+        data = json.loads(p.read_text())
+        assert data["omamark"] and isinstance(data["suite"], int) and isinstance(data["problems"], list)
+        assert all(isinstance(data[k], dict) for k in ("machine", "profiles", "metrics")) and data["date"][:10]
+        # Metrics this version doesn't know, or that aren't positive numbers, can't be shown or compared.
+        data["metrics"] = {k: m for k, m in data["metrics"].items() if k in METRICS and m["value"] > 0 <= m["spread"]}
+        return data
+    except (OSError, ValueError, KeyError, TypeError, AssertionError):
+        sys.exit(L(f"Not an omamark result: {path}", f"Kein omamark-Ergebnis: {path}"))
+
+
+def reference():
+    return load(REFERENCE) if REFERENCE.exists() else None
+
+
+def number(x):
+    text = f"{x:,.0f}" if x >= 100 else f"{x:,.1f}"
+    return text.translate(str.maketrans(",.", ".,")) if GERMAN else text
+
+
+def notes(info):
+    """Sentences that explain a profile's numbers."""
+    out = []
+    for d in info.get("devices", []):
+        if d["name"] != info.get("device"):
+            out.append(f"{d['name']}: " + ", ".join(
+                f"{number(statistics.median(r))} {METRICS[k][2]}" for k, r in d["runs"].items() if k in METRICS))
+    if info.get("kept"):
+        out.append(L(f"Keeps {info['kept']:.0%} of its speed under full load",
+                     f"Hält unter Volllast {info['kept']:.0%} des Tempos"))
+    if info.get("watts"):
+        out.append(L(f"Draws {number(info['watts'])} W when idle", f"Braucht im Leerlauf {number(info['watts'])} W"))
+    if info.get("max_cpu_temp"):
+        out.append(L(f"CPU up to {info['max_cpu_temp']:.0f} °C", f"CPU bis {info['max_cpu_temp']:.0f} °C"))
+    return out
+
+
+def show(result):
+    ref, m = reference(), result["machine"]
+    say(f"\n{m.get('model') or 'PC'} · {m.get('cpu')} · {m.get('ram_gb')} GB RAM")
+    say(" · ".join(g["name"] for g in m.get("gpus", [])) or L("no GPU", "keine Grafikkarte"))
+    for profile, title in PROFILES.items():
+        info = result["profiles"].get(profile)
+        if not info:
+            continue
+        points = score(result["metrics"], ref, profile)
+        device = f" · {info['device']}" if info.get("device") else ""
+        say(f"\n{title}{device}" + (f"  →  {points:.0f} {L('points', 'Punkte')}" if points else ""))
+        for k in [k for k, x in METRICS.items() if x[0] == profile and k in result["metrics"]]:
+            x = result["metrics"][k]
+            shaky = L("  unsteady", "  schwankt") + f" ({x['spread']:.0%})" if x["spread"] > 0.1 else ""
+            say(f"  {METRICS[k][1]:<34}{number(x['value']):>12} {METRICS[k][2]}{shaky}")
+        for line in notes(info):
+            say(f"  {line}")
+        for e in info.get("skipped", []):
+            say(f"  – {e}")
+    if result["problems"]:
+        say(L("\n! Not a fair measurement:", "\n! Keine faire Messung:"))
+        for p in result["problems"]:
+            say(f"  {explain(p)}")
+
+
+def measure(profile, a, info):
+    """Runs one profile. Fills info and returns its runs by metric."""
+    if profile == "basics":
+        runs = {}
+        for name, test in (("CPU", lambda: bench_cpu(a.repeats)), ("RAM", lambda: bench_memory(a.repeats)),
+                           ("SSD", lambda: bench_disk(a.repeats, Path(a.disk or HOME).expanduser()))):
+            step(name)
+            try:
+                runs.update(test())
+            except Skip as e:
+                info["skipped"].append(f"{name}: {e}")
+        return runs
+    test = {"coding": bench_coding, "graphics": bench_graphics, "training": bench_training,
+            "inference": bench_inference, "battery": bench_battery}.get(profile)
+    try:
+        data = test(a.repeats) if test else bench_endurance(a.minutes)
+    except Skip as e:
+        info["skipped"].append(str(e))
+        return {}
+    info["skipped"] += data.pop("errors", [])
+    runs = data.pop("runs", None)
+    if runs is None:
+        best = best_device(data["devices"])
+        runs, info["device"] = best["runs"], best["name"]
+    info.update(data)
+    return runs
+
+
+def cmd_run(a):
+    wanted = a.profiles or [p for p in PROFILES if p not in ON_REQUEST]
+    power, problems = preflight(wanted)
+    if problems:
+        say(L("This would distort the results:", "Das würde die Ergebnisse verfälschen:"))
+        for p in problems:
+            say(f"  - {explain(p)}")
+        if not confirm(L("Measure anyway?", "Trotzdem messen?"), a.force):
+            sys.exit(L("Stopped. --force measures anyway.", "Abgebrochen. --force misst trotzdem."))
+    result = {"omamark": VERSION, "suite": SUITE, "date": dt.datetime.now().isoformat(timespec="seconds"),
+              "machine": machine(), "power": power, "problems": problems, "profiles": {}, "metrics": {}}
+    for profile in [p for p in PROFILES if p in wanted]:
+        say(f"▸ {PROFILES[profile]}")
+        event("profile", profile=profile, title=PROFILES[profile])
+        # Something may have started since the last look, and spoil only this profile.
+        known = {p.split(":")[0] for p in problems}
+        problems += [p for p in preflight([profile])[1] if p.split(":")[0] not in known]
+        info = {"skipped": []}
+        with TempWatch() as temp:
+            runs = measure(profile, a, info)
+        info["max_cpu_temp"] = temp.max
+        if info.get("model") not in (None, MODEL):
+            problems.append(f"model:{info['model']}")
+        result["profiles"][profile] = info
+        result["metrics"].update({k: summarize(v) for k, v in runs.items()})
+    show(result)
+    if not result["metrics"]:
+        why = "; ".join(e for i in result["profiles"].values() for e in i["skipped"])
+        sys.exit(L("Nothing was measured: ", "Es wurde nichts gemessen: ") + why)
+    path = save(result, f"{dt.datetime.now():%Y-%m-%d_%H%M%S}")
+    say(f"\n{L('Saved', 'Gespeichert')}: {path}")
+    event("saved", id=path.stem)
+
+
+def save(result, name):
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    path = RESULTS / f"{name}.json"
+    part = path.with_suffix(".part")
+    part.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    part.rename(path)
+    return path
+
+
+def cmd_import(a):
+    for file in a.files:
+        data = load(file)
+        model = re.sub(r"[^A-Za-z0-9]+", "-", data["machine"].get("model") or "PC").strip("-")[:40]
+        name = f"{re.sub(r'[^0-9-]', '', data['date'][:10])}_{model}_{hashlib.sha256(Path(file).read_bytes()).hexdigest()[:6]}"
+        save(dict(data, imported=True), name)
+        say(name)
+        event("saved", id=name)
+
+
+def describe(result, name, ref):
+    """A result as the app shows it."""
+    profiles = {}
+    for p in PROFILES:
+        info = result["profiles"].get(p)
+        if info:
+            profiles[p] = {"score": score(result["metrics"], ref, p), "device": info.get("device"),
+                           "software": info.get("software"), "notes": notes(info), "skipped": info.get("skipped", []),
+                           "curve": info.get("curve", [])}
+    m = result["machine"]
+    return {"id": name, "date": result["date"], "model": m.get("model") or "PC", "cpu": m.get("cpu"),
+            "ram": m.get("ram_gb"), "gpus": [g["name"] for g in m.get("gpus", [])], "kernel": m.get("kernel"),
+            "imported": bool(result.get("imported")), "problems": [explain(x) for x in result["problems"]],
+            "comparable": result["suite"] == SUITE, "profiles": profiles,
+            "metrics": {k: {"value": x["value"], "spread": x["spread"]} for k, x in result["metrics"].items()}}
+
+
+def missing(profile):
+    """What a profile still needs, or None."""
+    if profile in ("basics", "endurance", "battery") and not seven_zip():
+        return "7zip"
+    if profile == "battery" and not batteries():
+        return L("a battery", "ein Akku")
+    if profile == "basics" and not shutil.which("fio"):
+        return "fio"
+    if profile == "coding" and not (shutil.which("gcc") or shutil.which("cc")):
+        return "gcc"
+    if profile == "graphics" and not shutil.which("glmark2-es2"):
+        return "glmark2"
+    if profile == "training" and not (os.environ.get("OMAMARK_TORCH_PYTHON") or (HOME / "venv/ready").exists()):
+        return "PyTorch"
+    if profile == "inference" and not (llama_bench() and (HOME / "models" / MODEL).exists()):
+        return L("language model", "Sprachmodell")
+    return None
+
+
+def cmd_status(_):
+    """Everything the app shows, as one JSON object."""
+    ref, results = reference(), []
+    for f in sorted(RESULTS.glob("*.json"), reverse=True):
+        try:
+            results.append(describe(load(f), f.stem, ref))
+        except (SystemExit, KeyError, TypeError, AttributeError):
+            continue
+    kind = torch_kind()
+    print(json.dumps({
+        "version": VERSION, "home": str(HOME), "machine": machine(),
+        "problems": [explain(p) for p in preflight(["basics"])[1]],
+        "profiles": [{"key": k, "title": t, "missing": missing(k), "onRequest": k in ON_REQUEST,
+                      "download": {"training": TORCH_SIZE_GB[kind], "inference": 1.3}.get(k, 0)}
+                     for k, t in PROFILES.items()],
+        "metrics": [{"key": k, "profile": p, "label": l, "unit": u} for k, (p, l, u) in METRICS.items()],
+        "reference": describe(ref, "reference", ref) if ref else None, "results": results}, ensure_ascii=False))
+
+
+def cmd_home(a):
+    if a.folder:
+        folder = Path(a.folder).expanduser().absolute()
+        folder.mkdir(parents=True, exist_ok=True)
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(f"{folder}\n")
+        say(folder)
+        if os.environ.get("OMAMARK_HOME"):
+            say(L("! $OMAMARK_HOME is set and wins over this.", "! $OMAMARK_HOME ist gesetzt und hat Vorrang."))
+    else:
+        say(HOME)
+
+
+def cmd_show(a):
+    show(load(a.result))
+
+
+def cmd_list(_):
+    files = sorted(RESULTS.glob("*.json"))
+    if not files:
+        say(L("No results yet: omamark run", "Noch keine Ergebnisse: omamark run"))
+    for f in files:
+        r = load(f)
+        say(f"{f.stem}  {', '.join(r['profiles'])}  {r['machine']['kernel']}{'  !' if r['problems'] else ''}")
+
+
+def cmd_compare(a):
+    old, new = load(a.first), load(a.second)
+    if old["suite"] != new["suite"]:
+        sys.exit(L("These results come from different test suites.",
+                   "Diese Ergebnisse stammen aus verschiedenen Testversionen."))
+    for tag, r in (("A", old), ("B", new)):
+        say(f"{tag}: {r['machine']['model'] or 'PC'} · {r['machine']['cpu']} · {r['date'][:10]}"
+            f" · {r['machine']['kernel']}{'  !' if r['problems'] else ''}")
+    say()
+    for k, (_, label, unit) in METRICS.items():
+        if k in old["metrics"] and k in new["metrics"]:
+            x, y = old["metrics"][k], new["metrics"][k]
+            change = y["value"] / x["value"] - 1
+            noise = max(x["spread"], y["spread"], 0.03)
+            mark = "≈" if abs(change) <= noise else ("▲" if change > 0 else "▼")
+            say(f"{label:<32}{number(x['value']):>12}{number(y['value']):>12} {unit:<6}{change:>+7.0%} {mark}")
+    say(L("\n≈ within the measuring noise", "\n≈ innerhalb der Messschwankung"))
+    if old["problems"] or new["problems"]:
+        say(L("! measured under poor conditions, see omamark show",
+              "! unter schlechten Bedingungen gemessen, siehe omamark show"))
+
+
+# --- setup ----------------------------------------------------------------
+
+def fetch(url, target, sha):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    digest, done = hashlib.sha256(), 0
+    req = urllib.request.Request(url, headers={"User-Agent": f"omamark/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+            digest.update(chunk)
+            done += len(chunk)
+            if total and done * 100 // total != (done - len(chunk)) * 100 // total:
+                event("progress", percent=done * 100 // total)
+            if total and sys.stdout.isatty():
+                print(f"\r  {target.name} {done * 100 // total:3d} %", end="", flush=True)
+    if sys.stdout.isatty():
+        print()
+    if digest.hexdigest() != sha:
+        part.unlink()
+        sys.exit(L(f"Checksum mismatch, deleted: {target.name}", f"Prüfsumme falsch, gelöscht: {target.name}"))
+    part.rename(target)
+
+
+def setup_basics(_):
+    tools = {"7zip": seven_zip(), "fio": shutil.which("fio"), "gcc": shutil.which("gcc") or shutil.which("cc"),
+             "glmark2": shutil.which("glmark2-es2")}
+    lacking = [t for t, found in tools.items() if not found]
+    if not lacking:
+        return say(L("basics: ready", "basics: bereit"))
+    installers = {"pacman": "sudo pacman -S --needed", "apt": "sudo apt install", "dnf": "sudo dnf install",
+                  "zypper": "sudo zypper install"}
+    install = next((c for e, c in installers.items() if shutil.which(e)), "")
+    if install.startswith("sudo apt") and "glmark2" in lacking:
+        lacking += ["glmark2-es2", "glmark2-es2-wayland"]
+    say(L("basics: please install the tools yourself:", "basics: bitte die Werkzeuge selbst installieren:")
+        + f"\n  {install} {' '.join(lacking)}")
+
+
+def torch_kind():
+    vendors = {g["vendor"] for g in gpus()}
+    return next((v for v in ("nvidia", "amd") if v in vendors), "cpu")
+
+
+def setup_training(a):
+    venv = HOME / "venv"
+    if (venv / "ready").exists():
+        return say(L("training: ready", "training: bereit"))
+    kind = a.torch or torch_kind()
+    if not shutil.which("uv"):
+        return say(L("training: please install uv first (https://docs.astral.sh/uv)",
+                     "training: bitte zuerst uv installieren (https://docs.astral.sh/uv)"))
+    if not room_for("training", TORCH_SIZE_GB[kind], a.yes, f"PyTorch {TORCH} ({TORCH_INDEX[kind]})"):
+        return
+    # Keep uv's cache next to the venv: hardlinks work and the home partition stays free.
+    env = dict(os.environ, UV_CACHE_DIR=str(HOME / "uv-cache"))
+    subprocess.run(["uv", "venv", "--clear", "--python", TORCH_PYTHON, venv], check=True, env=env)
+    subprocess.run(["uv", "pip", "install", "--python", venv / "bin/python", f"torch=={TORCH}",
+                    "--index-url", f"https://download.pytorch.org/whl/{TORCH_INDEX[kind]}"], check=True, env=env)
+    shutil.rmtree(HOME / "uv-cache", ignore_errors=True)
+    (venv / "ready").write_text(kind + "\n")
+    say(L("training: ready", "training: bereit"))
+
+
+def setup_inference(a):
+    model = HOME / "models" / MODEL
+    if llama_bench() and model.exists():
+        return say(L("inference: ready", "inference: bereit"))
+    if platform.machine() not in LLAMA:
+        return say(L("inference: no llama.cpp build for this CPU", "inference: kein llama.cpp für diese CPU"))
+    if not room_for("inference", 1.3, a.yes, f"llama.cpp {LLAMA_BUILD} + {MODEL}"):
+        return
+    if not llama_bench():
+        arch, sha = LLAMA[platform.machine()]
+        name = f"llama-{LLAMA_BUILD}-bin-ubuntu-vulkan-{arch}.tar.gz"
+        archive = HOME / name
+        fetch(f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/{name}", archive, sha)
+        with tarfile.open(archive) as t:
+            t.extractall(HOME / "llama", filter="data")
+        archive.unlink()
+    if not model.exists():
+        fetch(MODEL_URL, model, MODEL_SHA)
+    say(L("inference: ready", "inference: bereit"))
+
+
+def room_for(name, gb, yes, what):
+    HOME.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(HOME).free / 1e9
+    # Twice the size: packages lie on the disk packed and unpacked at once.
+    if free < gb * 2:
+        if EVENTS:
+            sys.exit(L(f"Needs {gb * 2:.0f} GB free in {HOME}", f"Braucht {gb * 2:.0f} GB frei in {HOME}"))
+        say(L(f"{name}: needs {gb * 2:.0f} GB free in {HOME}, there are {free:.0f}",
+              f"{name}: braucht {gb * 2:.0f} GB frei in {HOME}, es sind {free:.0f}"))
+        return False
+    return confirm(L(f"{name}: download {what}, about {gb} GB, to {HOME}?",
+                     f"{name}: {what}, etwa {gb} GB, nach {HOME} laden?"), yes)
+
+
+def cmd_setup(a):
+    for p in dict.fromkeys(p if p in ("training", "inference") else "basics" for p in a.profiles or PROFILES):
+        event("profile", profile=p, title=PROFILES[p])
+        {"basics": setup_basics, "training": setup_training, "inference": setup_inference}[p](a)
+        if EVENTS and missing(p):
+            sys.exit(L(f"Could not get everything for: {PROFILES[p]}", f"Nicht alles geladen für: {PROFILES[p]}"))
+
+
+def main():
+    global EVENTS
+    p = argparse.ArgumentParser(prog="omamark", description=__doc__.split(" - ")[1])
+    p.add_argument("--version", action="version", version=f"omamark {VERSION} (suite {SUITE})")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, func, text):
+        s = sub.add_parser(name, help=text)
+        s.set_defaults(func=func)
+        s.add_argument("--events", action="store_true", help=argparse.SUPPRESS)
+        return s
+    s = add("setup", cmd_setup, L("get what the tests need", "holen, was die Tests brauchen"))
+    s.add_argument("profiles", nargs="*", metavar="|".join(PROFILES))
+    s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--torch", choices=TORCH_INDEX)
+    s = add("run", cmd_run, L("measure this PC", "diesen PC messen"))
+    s.add_argument("profiles", nargs="*", metavar="|".join(PROFILES))
+    s.add_argument("--force", action="store_true", help=L("ignore bad conditions", "schlechte Bedingungen ignorieren"))
+    s.add_argument("--repeats", type=int, default=3)
+    s.add_argument("--minutes", type=float, default=10, help=L("length of endurance", "Dauer von endurance"))
+    s.add_argument("--disk", help=L("folder on the drive to test", "Ordner auf dem Laufwerk, das getestet wird"))
+    add("list", cmd_list, L("list saved results", "gespeicherte Ergebnisse auflisten"))
+    add("show", cmd_show, L("show one result", "ein Ergebnis anzeigen")).add_argument("result")
+    s = add("compare", cmd_compare, L("compare two results", "zwei Ergebnisse vergleichen"))
+    s.add_argument("first")
+    s.add_argument("second")
+    add("import", cmd_import, L("add result files from other PCs", "Ergebnisdateien anderer PCs hinzufügen")
+        ).add_argument("files", nargs="+")
+    add("home", cmd_home, L("show or pick the folder for downloads and results",
+                            "Ordner für Downloads und Ergebnisse zeigen oder wählen")).add_argument("folder", nargs="?")
+    add("status", cmd_status, L("everything as JSON", "alles als JSON"))
+    a = p.parse_args()
+    EVENTS = a.events
+    for name in getattr(a, "profiles", None) or []:
+        if name not in PROFILES:
+            p.error(f"{name}: {', '.join(PROFILES)}")
+    if getattr(a, "repeats", 1) < 1:
+        p.error("--repeats >= 1")
+    try:
+        a.func(a)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:  # e.g. piped into head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    except subprocess.CalledProcessError as e:
+        sys.exit(L(f"Failed: {e.cmd[0]}", f"Fehlgeschlagen: {e.cmd[0]}"))
+    except OSError as e:  # no network, a full disk
+        sys.exit(f"omamark: {e}")
+
+
+if __name__ == "__main__":
+    main()
