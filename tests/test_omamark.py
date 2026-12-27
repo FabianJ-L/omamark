@@ -82,6 +82,16 @@ class Test(unittest.TestCase):
                 om.gpu_busy.return_value = 93
                 self.assertEqual(om.preflight(["battery"])[1], ["gpu:93"])
 
+    def test_one_hiccup_leaves_endurance_steady(self):
+        self.assertEqual(om.last_third([200] * 18 + [100, 100, 100, 100, 50, 100, 100, 100, 100]), [100, 100, 100])
+        self.assertEqual(om.last_third([3, 2, 1]), [3, 2, 1])
+
+    def test_reference_covers_everything_but_the_battery(self):
+        ref = om.reference()
+        self.assertEqual((ref["suite"], ref["problems"]), (om.SUITE, []))
+        self.assertEqual(set(ref["metrics"]), {k for k, m in om.METRICS.items() if m[0] != "battery"})
+        self.assertAlmostEqual(om.score(ref["metrics"], ref, "basics"), 100)
+
     def test_pci_name(self):
         with tempfile.NamedTemporaryFile("w") as f:
             f.write("1000  Other\n\t1900  Wrong\n1002  AMD/ATI\n\t1900  HawkPoint1\n\t747e  Navi 32 [Radeon RX 7800 XT]\n")

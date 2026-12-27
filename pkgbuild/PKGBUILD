@@ -24,6 +24,7 @@ package() {
   # The command that does the measuring; the binary hands `omamark run` to it.
   install -Dm755 omamark "$pkgdir/usr/share/omamark/omamark"
   install -Dm644 workloads/train.py "$pkgdir/usr/share/omamark/workloads/train.py"
+  install -Dm644 reference.json "$pkgdir/usr/share/omamark/reference.json"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/omamark.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omamark.svg"
   install -Dm644 "$startdir/omamark.desktop" "$pkgdir/usr/share/applications/omamark.desktop"

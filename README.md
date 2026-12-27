@@ -38,6 +38,13 @@ and a language model (1.3 GB). Omamark downloads them only when you press the
 button for it, into `~/.local/share/omamark`. To keep them on another drive, run
 `omamark home /path/to/folder` first.
 
+**Prebuilt package (x86_64):** download `omamark-*.pkg.tar.zst` from the
+[latest release](https://github.com/FabianJ-L/omamark/releases/latest), then
+
+```sh
+sudo pacman -U omamark-*.pkg.tar.zst
+```
+
 **By hand:**
 
 ```sh
@@ -98,7 +105,7 @@ build: clone the repository and use `./omamark` instead of `omamark`.
   from the distribution, so on PCs that aren't equally up to date a small
   difference can come from the tools. A newer gcc in particular may be slower.
 - The points are relative to one laptop: Ryzen 9 8945HS, GeForce RTX 4060
-  Laptop, 16 GB RAM. They are no match for the scores of other benchmarks.
+  Laptop, 16 GB RAM. `battery` has no reference yet and shows no points. They are no match for the scores of other benchmarks.
 
 **Not tested yet:** AMD GPUs with ROCm, Intel GPUs, and ARM.
 

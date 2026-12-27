@@ -1,0 +1,315 @@
+{
+  "omamark": "0.1.0",
+  "suite": 1,
+  "date": "2026-12-27T09:34:17",
+  "machine": {
+    "model": "ASUSTeK COMPUTER INC. ROG Zephyrus G14 GA403UV_GA403UV",
+    "cpu": "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics",
+    "threads": 16,
+    "ram_gb": 14.9,
+    "gpus": [
+      {
+        "vendor": "nvidia",
+        "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+        "vram_mb": 8188,
+        "driver": "620.85.02"
+      },
+      {
+        "vendor": "amd",
+        "name": "AMD HawkPoint1",
+        "vram_mb": 512,
+        "driver": "7.3.10-4-omarchy"
+      }
+    ],
+    "os": "Omarchy",
+    "kernel": "7.3.10-4-omarchy"
+  },
+  "power": {
+    "on_mains": true,
+    "profile": "performance"
+  },
+  "problems": [],
+  "profiles": {
+    "basics": {
+      "skipped": [],
+      "max_cpu_temp": 95.25
+    },
+    "coding": {
+      "skipped": [],
+      "software": "gcc (GCC) 16.2.1 20260810",
+      "max_cpu_temp": 95.125
+    },
+    "graphics": {
+      "skipped": [],
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "devices": [
+        {
+          "name": "AMD Radeon 780M Graphics",
+          "runs": {
+            "graphics": [
+              684.892279223195,
+              696.1521829991125,
+              702.5828742626986
+            ]
+          }
+        },
+        {
+          "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "runs": {
+            "graphics": [
+              2387.4774374301164,
+              2374.3287264986693,
+              2394.554545605571
+            ]
+          }
+        }
+      ],
+      "software": "glmark2",
+      "max_cpu_temp": 93.375
+    },
+    "training": {
+      "skipped": [],
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "devices": [
+        {
+          "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "runs": {
+            "train_cnn": [
+              2458.6052846790512,
+              2451.173969475965,
+              2453.250346411722
+            ],
+            "train_transformer": [
+              135340.7981642613,
+              135295.6759832774,
+              135252.1093840653
+            ]
+          }
+        }
+      ],
+      "software": "PyTorch 2.16.0+cu132",
+      "max_cpu_temp": 92.25
+    },
+    "inference": {
+      "skipped": [],
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "devices": [
+        {
+          "name": "AMD Radeon 780M Graphics (RADV PHOENIX)",
+          "runs": {
+            "llm_prompt": [
+              1274.14,
+              1646.3,
+              1594.63
+            ],
+            "llm_generate": [
+              75.1706,
+              77.7455,
+              80.8178
+            ]
+          }
+        },
+        {
+          "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "runs": {
+            "llm_prompt": [
+              8374,
+              8579.98,
+              8524.17
+            ],
+            "llm_generate": [
+              205.175,
+              205.265,
+              205.563
+            ]
+          }
+        },
+        {
+          "name": "CPU",
+          "runs": {
+            "llm_prompt": [
+              373.556,
+              380.68,
+              395.143
+            ],
+            "llm_generate": [
+              37.17,
+              33.9637,
+              35.0867
+            ]
+          }
+        }
+      ],
+      "software": "llama.cpp b13729",
+      "model": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "max_cpu_temp": 95.25
+    },
+    "endurance": {
+      "skipped": [],
+      "curve": [
+        80697.0,
+        83259.0,
+        78615.0,
+        88873.0,
+        88276.0,
+        84366.0,
+        77151.0,
+        85878.0,
+        87210.0,
+        89943.0,
+        89862.0,
+        83352.0,
+        84182.0,
+        86266.0,
+        82280.0,
+        82336.0,
+        84644.0,
+        85820.0,
+        85222.0,
+        85381.0,
+        88223.0,
+        85554.0,
+        87245.0,
+        86112.0,
+        86185.0,
+        82665.0,
+        77527.0,
+        71705.0,
+        75384.0,
+        83136.0,
+        75760.0,
+        86307.0,
+        78414.0,
+        85952.0,
+        83225.0,
+        77762.0,
+        74660.0,
+        77533.0,
+        65439.0,
+        78270.0
+      ],
+      "kept": 0.9139732641516233,
+      "software": "10 min",
+      "max_cpu_temp": 95.25
+    }
+  },
+  "metrics": {
+    "cpu_single": {
+      "value": 8190.0,
+      "spread": 0.06373626373626373,
+      "runs": [
+        8442.0,
+        8190.0,
+        7920.0
+      ]
+    },
+    "cpu_multi": {
+      "value": 82506.0,
+      "spread": 0.1938162073061353,
+      "runs": [
+        70947.0,
+        82506.0,
+        86938.0
+      ]
+    },
+    "mem_copy": {
+      "value": 26.736180787162617,
+      "spread": 0.006685506317629236,
+      "runs": [
+        26.586338190447677,
+        26.76508309600953,
+        26.736180787162617
+      ]
+    },
+    "disk_seq_write": {
+      "value": 3085.510674,
+      "spread": 0.009061442319936608,
+      "runs": [
+        3068.783639,
+        3085.510674,
+        3096.742816
+      ]
+    },
+    "disk_seq_read": {
+      "value": 4966.585884,
+      "spread": 0.016925544420928845,
+      "runs": [
+        4966.585884,
+        4974.342243,
+        4890.280073
+      ]
+    },
+    "disk_rand_read": {
+      "value": 155140.571886,
+      "spread": 0.0648134065754812,
+      "runs": [
+        156418.916217,
+        155140.571886,
+        146363.727255
+      ]
+    },
+    "compile": {
+      "value": 13.081957194714319,
+      "spread": 0.04829658788223425,
+      "runs": [
+        12.965653170548231,
+        13.081957194714319,
+        13.597467065874378
+      ]
+    },
+    "graphics": {
+      "value": 2387.4774374301164,
+      "spread": 0.00847162732925044,
+      "runs": [
+        2387.4774374301164,
+        2374.3287264986693,
+        2394.554545605571
+      ]
+    },
+    "train_cnn": {
+      "value": 2453.250346411722,
+      "spread": 0.0030291711622321177,
+      "runs": [
+        2458.6052846790512,
+        2451.173969475965,
+        2453.250346411722
+      ]
+    },
+    "train_transformer": {
+      "value": 135295.6759832774,
+      "spread": 0.0006555182163173717,
+      "runs": [
+        135340.7981642613,
+        135295.6759832774,
+        135252.1093840653
+      ]
+    },
+    "llm_prompt": {
+      "value": 8524.17,
+      "spread": 0.024164229479233704,
+      "runs": [
+        8374,
+        8579.98,
+        8524.17
+      ]
+    },
+    "llm_generate": {
+      "value": 205.265,
+      "spread": 0.0018902394465689564,
+      "runs": [
+        205.175,
+        205.265,
+        205.563
+      ]
+    },
+    "endurance": {
+      "value": 76096.5,
+      "spread": 0.10056967140407246,
+      "runs": [
+        75572.0,
+        83225.0,
+        76096.5
+      ]
+    }
+  }
+}

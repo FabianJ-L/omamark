@@ -488,13 +488,22 @@ def bench_graphics(repeats):
 
 # --- endurance and battery ------------------------------------------------
 
+def last_third(curve):
+    """Three values for the last third of a run, each the median of a few passes.
+
+    Single passes are short, and one hiccup would make a long test look unsteady."""
+    late = curve[-max(3, len(curve) // 3):]
+    cuts = [round(i * len(late) / 3) for i in range(4)]
+    return [statistics.median(late[a:b]) for a, b in zip(cuts, cuts[1:])]
+
+
 def bench_endurance(minutes):
     runs, start = [], time.perf_counter()
     while len(runs) < 3 or time.perf_counter() - start < minutes * 60:
         runs.append(rate_cpu(os.cpu_count()))
         done = min(1, (time.perf_counter() - start) / (minutes * 60))
         event("progress", percent=round(done * 100))
-    late = runs[-max(1, len(runs) // 3):]
+    late = last_third(runs)
     return {"runs": {"endurance": late}, "curve": runs, "kept": statistics.median(late) / max(runs[:3]),
             "software": f"{minutes:g} min"}
 
